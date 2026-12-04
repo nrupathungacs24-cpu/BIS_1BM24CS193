@@ -1,0 +1,235 @@
+import random
+import math
+
+# ==========================================
+# 1. AGRICULTURAL DATASET & GEP PARAMETERS
+# ==========================================
+random.seed(42)  # For reproducible lab results
+
+# Variables:
+#   R = Seasonal Rainfall (normalized: 0.4 to 1.5)
+#   T = Avg Temperature   (normalized: 0.6 to 1.4)
+#   N = Nitrogen Input    (normalized: 0.2 to 1.6)
+#
+# True underlying agronomic relationship (unknown to GEP):
+#   Yield (tons/hectare) = 2.5 * R + 1.8 * N - 0.9 * (T * T) + 1.2
+DATASET = []
+for _ in range(40):
+    R = round(random.uniform(0.4, 1.5), 3)
+    T = round(random.uniform(0.6, 1.4), 3)
+    N = round(random.uniform(0.2, 1.6), 3)
+    true_yield = 2.5 * R + 1.8 * N - 0.9 * (T * T) + 1.2
+    DATASET.append(({"R": R, "T": T, "N": N}, true_yield))
+
+# Function set (arity = 2) and Terminal set
+FUNCTIONS = ["+", "-", "*", "/"]
+TERMINALS = ["R", "T", "N", "1.0", "2.0"]
+MAX_ARITY = 2
+
+# GEP Chromosome Structure: Head + Tail
+HEAD_LEN = 7
+TAIL_LEN = HEAD_LEN * (MAX_ARITY - 1) + 1  # Guarantees valid Expression Tree
+CHROM_LEN = HEAD_LEN + TAIL_LEN
+
+# GEP Hyperparameters
+POP_SIZE = 60
+GENERATIONS = 120
+MUTATION_RATE = 0.15
+IS_TRANSPOSITION_RATE = 0.10
+CROSSOVER_RATE = 0.75
+ELITISM_COUNT = 2
+
+
+# ==========================================
+# 2. EXPRESSION TREE DECODING & EVALUATION
+# ==========================================
+class Node:
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self.left = None
+        self.right = None
+
+
+def decode_chromosome_to_tree(chromosome):
+    """
+    Decodes a linear GEP chromosome (Karva / K-expression) into an
+    Expression Tree using breadth-first level-order construction.
+    """
+    root = Node(chromosome[0])
+    queue = [root]
+    idx = 1
+
+    while queue and idx < len(chromosome):
+        current = queue.pop(0)
+        if current.symbol in FUNCTIONS:
+            current.left = Node(chromosome[idx])
+            idx += 1
+            queue.append(current.left)
+
+            if idx < len(chromosome):
+                current.right = Node(chromosome[idx])
+                idx += 1
+                queue.append(current.right)
+
+    return root
+
+
+def eval_tree(node, env):
+    """Evaluates an Expression Tree for a given agricultural sample `env`."""
+    sym = node.symbol
+    if sym not in FUNCTIONS:
+        return env[sym] if sym in env else float(sym)
+
+    left_val = eval_tree(node.left, env)
+    right_val = eval_tree(node.right, env)
+
+    if sym == "+":
+        return left_val + right_val
+    elif sym == "-":
+        return left_val - right_val
+    elif sym == "*":
+        return left_val * right_val
+    elif sym == "/":
+        # Protected division to prevent ZeroDivisionError
+        return left_val / right_val if abs(right_val) > 1e-6 else left_val
+
+
+def tree_to_formula(node):
+    """Converts an Expression Tree into a human-readable math equation."""
+    if node.symbol not in FUNCTIONS:
+        return node.symbol
+    return f"({tree_to_formula(node.left)} {node.symbol} {tree_to_formula(node.right)})"
+
+
+def calculate_mse(chromosome):
+    """Mean Squared Error (MSE) of predicted crop yield across the dataset."""
+    tree = decode_chromosome_to_tree(chromosome)
+    total_sq_error = 0.0
+    for features, actual_yield in DATASET:
+        pred = eval_tree(tree, features)
+        # Guard against overflow from extreme expressions
+        if math.isnan(pred) or math.isinf(pred) or abs(pred) > 1e6:
+            return 1e9
+        total_sq_error += (pred - actual_yield) ** 2
+    return total_sq_error / len(DATASET)
+
+
+def fitness(chromosome):
+    """Converts MSE minimization into fitness maximization in (0, 1]."""
+    mse = calculate_mse(chromosome)
+    return 1.0 / (1.0 + mse)
+
+
+# ==========================================
+# 3. GEP GENETIC OPERATORS
+# ==========================================
+def create_chromosome():
+    """Creates a valid GEP chromosome: Head (Funcs + Terms) + Tail (Terms only)."""
+    head_symbols = FUNCTIONS + TERMINALS
+    head = [random.choice(head_symbols) for _ in range(HEAD_LEN)]
+    tail = [random.choice(TERMINALS) for _ in range(TAIL_LEN)]
+    return head + tail
+
+
+def tournament_selection(population, k=4):
+    candidates = random.sample(population, k)
+    return max(candidates, key=fitness)
+
+
+def one_point_crossover(p1, p2):
+    if random.random() < CROSSOVER_RATE:
+        pt = random.randint(1, CHROM_LEN - 1)
+        return p1[:pt] + p2[pt:], p2[:pt] + p1[pt:]
+    return p1[:], p2[:]
+
+
+def mutate(chromosome):
+    """Point mutation respecting Head vs Tail symbol constraints."""
+    head_symbols = FUNCTIONS + TERMINALS
+    for i in range(CHROM_LEN):
+        if random.random() < MUTATION_RATE:
+            if i < HEAD_LEN:
+                chromosome[i] = random.choice(head_symbols)
+            else:
+                chromosome[i] = random.choice(TERMINALS)
+    return chromosome
+
+
+def transpose_is(chromosome):
+    """Insertion Sequence (IS) transposition: copies a short sequence into the Head."""
+    if random.random() < IS_TRANSPOSITION_RATE:
+        seq_len = random.randint(1, 3)
+        start = random.randint(0, CHROM_LEN - seq_len)
+        fragment = chromosome[start : start + seq_len]
+        insert_pos = random.randint(1, HEAD_LEN - 1)  # Never overwrite root at index 0
+        for offset, gene in enumerate(fragment):
+            if insert_pos + offset < HEAD_LEN:
+                chromosome[insert_pos + offset] = gene
+    return chromosome
+
+
+# ==========================================
+# 4. MAIN GEP EVOLUTION & CROP OPTIMIZATION
+# ==========================================
+def run_gep():
+    population = [create_chromosome() for _ in range(POP_SIZE)]
+
+    for gen in range(GENERATIONS):
+        population.sort(key=fitness, reverse=True)
+
+        if gen % 20 == 0 or gen == GENERATIONS - 1:
+            best = population[0]
+            mse = calculate_mse(best)
+            print(f"Gen {gen:3d} | Best MSE: {mse:.5f} | Karva String: {''.join(best)}")
+
+        next_gen = population[:ELITISM_COUNT]
+
+        while len(next_gen) < POP_SIZE:
+            p1 = tournament_selection(population)
+            p2 = tournament_selection(population)
+            c1, c2 = one_point_crossover(p1, p2)
+            c1 = transpose_is(mutate(c1))
+            c2 = transpose_is(mutate(c2))
+            next_gen.append(c1)
+            if len(next_gen) < POP_SIZE:
+                next_gen.append(c2)
+
+        population = next_gen
+
+    best_chrom = max(population, key=fitness)
+    return best_chrom
+
+
+def optimize_nitrogen_for_improvement(best_tree, rainfall=1.1, temp=0.95):
+    """
+    Uses the evolved GEP crop model to find the optimal Nitrogen input (N)
+    that maximizes crop yield for given seasonal weather conditions.
+    """
+    best_n = 0.2
+    max_yield = -float("inf")
+    n_val = 0.2
+    while n_val <= 1.6001:
+        pred = eval_tree(best_tree, {"R": rainfall, "T": temp, "N": n_val})
+        if pred > max_yield:
+            max_yield = pred
+            best_n = n_val
+        n_val += 0.05
+    return round(best_n, 2), round(max_yield, 3)
+
+
+if __name__ == "__main__":
+    print("NRUPATHUNGA_A_V 1BM24CS193")
+    best_chromosome = run_gep()
+    best_tree = decode_chromosome_to_tree(best_chromosome)
+    final_mse = calculate_mse(best_chromosome)
+
+    print("\n--- Gene Expression Programming Complete ---")
+    print(f"Best Chromosome (K-expression): {' '.join(best_chromosome)}")
+    print(f"Evolved Crop Yield Formula    : Yield = {tree_to_formula(best_tree)}")
+    print(f"Prediction Mean Squared Error : {final_mse:.5f}")
+
+    # Demonstrate agricultural improvement (fertilizer optimization)
+    opt_n, pred_yield = optimize_nitrogen_for_improvement(best_tree, rainfall=1.1, temp=0.95)
+    print("\n--- Crop Improvement Recommendation (R=1.1, T=0.95) ---")
+    print(f"Recommended Nitrogen Input (N): {opt_n} units")
+    print(f"Predicted Maximum Crop Yield  : {pred_yield} tons/hectare")
