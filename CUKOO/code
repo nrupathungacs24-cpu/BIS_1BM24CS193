@@ -1,0 +1,201 @@
+import random
+import math
+
+# ==========================================
+# 1. FOOD DATABASE & NUTRITIONAL TARGETS
+# ==========================================
+random.seed(42)  # For reproducible lab results
+
+# Food items: (Name, Cost ($), Calories (kcal), Protein (g), Carbs (g), Fat (g)) per 100g serving
+FOODS = [
+    ("Oats",          0.40, 389, 16.9, 66.3,  6.9),
+    ("Chicken Breast",1.80, 165, 31.0,  0.0,  3.6),
+    ("Brown Rice",    0.35, 112,  2.6, 23.5,  0.9),
+    ("Eggs",          0.75, 155, 13.0,  1.1, 11.0),
+    ("Broccoli",      0.60,  34,  2.8,  6.6,  0.4),
+    ("Almonds",       2.20, 579, 21.2, 21.6, 49.9),
+    ("Lentils",       0.45, 116,  9.0, 20.1,  0.4),
+    ("Milk",          0.30,  42,  3.4,  5.0,  1.0)
+]
+
+NUM_FOODS = len(FOODS)
+
+# Daily Nutritional Constraints (Min, Max)
+CALORIE_BOUNDS = (2000.0, 2300.0)
+PROTEIN_MIN    = 120.0
+CARBS_BOUNDS   = (200.0, 280.0)
+FAT_BOUNDS     = (45.0, 75.0)
+
+# Serving bounds per food item (in 100g units: 0 to 5 servings = 0g to 500g)
+SERVING_MIN = 0.0
+SERVING_MAX = 5.0
+
+# Cuckoo Search Hyperparameters
+NUM_NESTS = 30
+MAX_ITERATIONS = 150
+PA = 0.25          # Discovery / abandonment probability
+BETA = 1.5         # Lévy flight exponent
+ALPHA_STEP = 0.25  # Step size scaling factor
+
+
+# ==========================================
+# 2. FITNESS FUNCTION (COST + PENALTIES)
+# ==========================================
+def evaluate_diet(nest):
+    """
+    Calculates total daily cost plus heavy penalties for violating
+    macro-nutrient or calorie constraints. Lower value is better.
+    """
+    total_cost = 0.0
+    total_cal = 0.0
+    total_pro = 0.0
+    total_carb = 0.0
+    total_fat = 0.0
+
+    for i, servings in enumerate(nest):
+        _, cost, cal, pro, carb, fat = FOODS[i]
+        total_cost += servings * cost
+        total_cal  += servings * cal
+        total_pro  += servings * pro
+        total_carb += servings * carb
+        total_fat  += servings * fat
+
+    penalty = 0.0
+    # Calorie constraints
+    if total_cal < CALORIE_BOUNDS[0]:
+        penalty += (CALORIE_BOUNDS[0] - total_cal) * 0.5
+    elif total_cal > CALORIE_BOUNDS[1]:
+        penalty += (total_cal - CALORIE_BOUNDS[1]) * 0.5
+
+    # Minimum protein constraint
+    if total_pro < PROTEIN_MIN:
+        penalty += (PROTEIN_MIN - total_pro) * 2.0
+
+    # Carbohydrate constraints
+    if total_carb < CARBS_BOUNDS[0]:
+        penalty += (CARBS_BOUNDS[0] - total_carb) * 0.5
+    elif total_carb > CARBS_BOUNDS[1]:
+        penalty += (total_carb - CARBS_BOUNDS[1]) * 0.5
+
+    # Fat constraints
+    if total_fat < FAT_BOUNDS[0]:
+        penalty += (FAT_BOUNDS[0] - total_fat) * 1.0
+    elif total_fat > FAT_BOUNDS[1]:
+        penalty += (total_fat - FAT_BOUNDS[1]) * 1.0
+
+    return total_cost + penalty
+
+
+def get_nutrition_summary(nest):
+    """Returns exact cost and nutrient totals for a diet vector."""
+    cost = sum(nest[i] * FOODS[i][1] for i in range(NUM_FOODS))
+    cal  = sum(nest[i] * FOODS[i][2] for i in range(NUM_FOODS))
+    pro  = sum(nest[i] * FOODS[i][3] for i in range(NUM_FOODS))
+    carb = sum(nest[i] * FOODS[i][4] for i in range(NUM_FOODS))
+    fat  = sum(nest[i] * FOODS[i][5] for i in range(NUM_FOODS))
+    return cost, cal, pro, carb, fat
+
+
+# ==========================================
+# 3. LÉVY FLIGHT & NEST OPERATORS
+# ==========================================
+def levy_flight_step():
+    """Generates a step size from a Lévy distribution using Mantegna's algorithm."""
+    numerator = math.gamma(1.0 + BETA) * math.sin(math.pi * BETA / 2.0)
+    denominator = (
+        math.gamma((1.0 + BETA) / 2.0)
+        * BETA
+        * (2.0 ** ((BETA - 1.0) / 2.0))
+    )
+    sigma_u = (numerator / denominator) ** (1.0 / BETA)
+
+    u = random.gauss(0.0, sigma_u)
+    v = random.gauss(0.0, 1.0)
+    step = u / (abs(v) ** (1.0 / BETA))
+    return step
+
+
+def clamp_nest(nest):
+    return [max(SERVING_MIN, min(SERVING_MAX, val)) for val in nest]
+
+
+def create_random_nest():
+    return [random.uniform(SERVING_MIN, SERVING_MAX) for _ in range(NUM_FOODS)]
+
+
+# ==========================================
+# 4. MAIN CUCKOO SEARCH LOOP
+# ==========================================
+def run_cuckoo_search():
+    nests = [create_random_nest() for _ in range(NUM_NESTS)]
+    fitness_vals = [evaluate_diet(n) for n in nests]
+
+    best_idx = min(range(NUM_NESTS), key=lambda i: fitness_vals[i])
+    best_nest = nests[best_idx][:]
+    best_fitness = fitness_vals[best_idx]
+
+    for iteration in range(MAX_ITERATIONS):
+        # 1. Generate a new cuckoo solution via Lévy flight from a random nest
+        i = random.randrange(NUM_NESTS)
+        new_nest = []
+        for d in range(NUM_FOODS):
+            step = levy_flight_step()
+            # Scale step relative to difference from current best nest
+            delta = ALPHA_STEP * step * (nests[i][d] - best_nest[d])
+            if abs(delta) < 1e-6:
+                delta = ALPHA_STEP * step
+            new_nest.append(nests[i][d] + delta)
+
+        new_nest = clamp_nest(new_nest)
+        new_fitness = evaluate_diet(new_nest)
+
+        # 2. Choose a random nest j and replace if the new cuckoo egg is better
+        j = random.randrange(NUM_NESTS)
+        if new_fitness < fitness_vals[j]:
+            nests[j] = new_nest
+            fitness_vals[j] = new_fitness
+
+        # 3. Abandon a fraction (PA) of the worst nests and build new ones
+        ranked_indices = sorted(range(NUM_NESTS), key=lambda idx: fitness_vals[idx])
+        num_abandon = int(PA * NUM_NESTS)
+        for idx in ranked_indices[-num_abandon:]:
+            # Biased random walk to replace abandoned nests
+            r1, r2 = random.sample(range(NUM_NESTS), 2)
+            step_size = random.random()
+            abandoned_new = [
+                nests[idx][d] + step_size * (nests[r1][d] - nests[r2][d])
+                for d in range(NUM_FOODS)
+            ]
+            nests[idx] = clamp_nest(abandoned_new)
+            fitness_vals[idx] = evaluate_diet(nests[idx])
+
+        # 4. Track global best nest
+        curr_best_idx = min(range(NUM_NESTS), key=lambda idx: fitness_vals[idx])
+        if fitness_vals[curr_best_idx] < best_fitness:
+            best_fitness = fitness_vals[curr_best_idx]
+            best_nest = nests[curr_best_idx][:]
+
+        if iteration % 30 == 0 or iteration == MAX_ITERATIONS - 1:
+            print(f"Iter {iteration:3d} | Best Objective Score: {best_fitness:.2f}")
+
+    return best_nest
+
+
+if __name__ == "__main__":
+    print("NRUPATHUNGA_A_V 1BM24CS193")
+    optimal_diet = run_cuckoo_search()
+    cost, cal, pro, carb, fat = get_nutrition_summary(optimal_diet)
+
+    print("\n--- Diet Optimization Complete ---")
+    print("Recommended Daily Food Plan:")
+    for i, servings in enumerate(optimal_diet):
+        grams = servings * 100.0
+        if grams >= 5.0:  # Display foods with meaningful portions
+            print(f"  {FOODS[i][0]:<15}: {grams:6.1f} g  (${servings * FOODS[i][1]:.2f})")
+
+    print("\nDaily Nutritional & Cost Summary:")
+    print(f"  Total Cost    : ${cost:.2f}")
+    print(f"  Calories      : {cal:.1f} kcal  (Target: 2000–2300 kcal)")
+    print(f"  Protein       : {pro:.1f} g     (Target: >= 120 g)")
+    print(f"  Carbohydrates : {carb:.1f} g     (Target: 200–280 g)")
+    print(f"  Fat           : {fat:.1f} g     (Target: 45–75 g)")
