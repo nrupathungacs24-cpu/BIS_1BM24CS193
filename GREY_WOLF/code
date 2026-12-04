@@ -1,0 +1,209 @@
+import cv2
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def generate_synthetic_mri(size=256):
+    """Generates a synthetic brain MRI-like phantom with distinct tissue intensities
+
+    (Background, Cranium/Skull, Soft Tissue/Brain, and High-Intensity Lesion/Tumor).
+    """
+    img = np.zeros((size, size), dtype=np.uint8)
+    center = (size // 2, size // 2)
+
+    # Outer skull ring (intensity ~180)
+    cv2.ellipse(img, center, (100, 115), 0, 0, 360, 180, -1)
+    # Inner cavity / cerebrospinal fluid (intensity ~40)
+    cv2.ellipse(img, center, (88, 102), 0, 0, 360, 40, -1)
+    # Brain parenchyma / soft tissue (intensity ~110)
+    cv2.ellipse(img, center, (82, 95), 0, 0, 360, 110, -1)
+    # Simulated hyperintense lesion / tumor (intensity ~230)
+    cv2.circle(img, (center[0] + 30, center[1] - 25), 18, 230, -1)
+
+    # Add realistic Gaussian noise
+    noise = np.random.normal(0, 8, img.shape)
+    noisy_img = np.clip(img + noise, 0, 255).astype(np.uint8)
+    return noisy_img
+
+
+def otsu_between_class_variance(thresholds, hist, total_pixels):
+    """Objective (Fitness) Function: Multi-level Otsu between-class variance.
+
+    Higher variance = better separation between tissue types.
+    """
+    # Sort and round thresholds to valid integer pixel intensities [1..254]
+    thresh = np.sort(np.round(thresholds)).astype(int)
+
+    # Penalize duplicate thresholds so wolves spread out across intensity levels
+    if len(np.unique(thresh)) < len(thresh):
+        return 0.0
+
+    # Define intensity boundaries: [0, t1, t2, ..., 256]
+    bounds = np.concatenate(([0], thresh, [256]))
+    intensities = np.arange(256)
+
+    global_mean = np.sum(intensities * hist) / total_pixels
+    between_variance = 0.0
+
+    for i in range(len(bounds) - 1):
+        start, end = bounds[i], bounds[i + 1]
+        class_hist = hist[start:end]
+        weight = np.sum(class_hist) / total_pixels
+
+        if weight > 0:
+            class_mean = np.sum(intensities[start:end] * class_hist) / np.sum(
+                class_hist
+            )
+            between_variance += weight * ((class_mean - global_mean) ** 2)
+
+    return between_variance
+
+
+class GreyWolfOptimizer:
+
+    def __init__(
+        self, obj_func, dim, n_wolves=20, max_iter=50, lb=1, ub=254
+    ):
+        self.obj_func = obj_func
+        self.dim = dim  # Number of thresholds (classes - 1)
+        self.n_wolves = n_wolves  # Pack size
+        self.max_iter = max_iter  # Maximum hunting iterations
+        self.lb = lb  # Lower pixel intensity bound
+        self.ub = ub  # Upper pixel intensity bound
+
+    def optimize(self, hist, total_pixels):
+        # Initialize wolf positions randomly within intensity bounds
+        positions = np.random.uniform(self.lb, self.ub, (self.n_wolves, self.dim))
+
+        # Initialize Alpha, Beta, and Delta leaders (maximizing fitness)
+        alpha_pos, alpha_score = np.zeros(self.dim), -np.inf
+        beta_pos, beta_score = np.zeros(self.dim), -np.inf
+        delta_pos, delta_score = np.zeros(self.dim), -np.inf
+
+        convergence_curve = []
+
+        for iteration in range(self.max_iter):
+            for i in range(self.n_wolves):
+                # Enforce search space boundaries
+                positions[i] = np.clip(positions[i], self.lb, self.ub)
+
+                # Evaluate fitness of current wolf
+                fitness = self.obj_func(positions[i], hist, total_pixels)
+
+                # Update Alpha, Beta, and Delta hierarchy
+                if fitness > alpha_score:
+                    delta_score, delta_pos = beta_score, beta_pos.copy()
+                    beta_score, beta_pos = alpha_score, alpha_pos.copy()
+                    alpha_score, alpha_pos = fitness, positions[i].copy()
+                elif fitness > beta_score:
+                    delta_score, delta_pos = beta_score, beta_pos.copy()
+                    beta_score, beta_pos = fitness, positions[i].copy()
+                elif fitness > delta_score:
+                    delta_score, delta_pos = fitness, positions[i].copy()
+
+            # Parameter 'a' decreases linearly from 2 to 0 (balances exploration vs. exploitation)
+            a = 2.0 - iteration * (2.0 / self.max_iter)
+
+            # Update positions of all wolves (Omega pack follows Alpha, Beta, Delta)
+            for i in range(self.n_wolves):
+                for j in range(self.dim):
+                    # Update relative to Alpha
+                    r1, r2 = np.random.rand(), np.random.rand()
+                    A1 = 2 * a * r1 - a
+                    C1 = 2 * r2
+                    D_alpha = abs(C1 * alpha_pos[j] - positions[i, j])
+                    X1 = alpha_pos[j] - A1 * D_alpha
+
+                    # Update relative to Beta
+                    r1, r2 = np.random.rand(), np.random.rand()
+                    A2 = 2 * a * r1 - a
+                    C2 = 2 * r2
+                    D_beta = abs(C2 * beta_pos[j] - positions[i, j])
+                    X2 = beta_pos[j] - A2 * D_beta
+
+                    # Update relative to Delta
+                    r1, r2 = np.random.rand(), np.random.rand()
+                    A3 = 2 * a * r1 - a
+                    C3 = 2 * r2
+                    D_delta = abs(C3 * delta_pos[j] - positions[i, j])
+                    X3 = delta_pos[j] - A3 * D_delta
+
+                    # Average influence of top 3 leaders
+                    positions[i, j] = (X1 + X2 + X3) / 3.0
+
+            convergence_curve.append(alpha_score)
+
+        best_thresholds = np.sort(np.round(alpha_pos)).astype(int)
+        return best_thresholds, alpha_score, convergence_curve
+
+
+def segment_image(image, thresholds):
+    """Applies optimal thresholds to segment the image into distinct tissue masks."""
+    segmented = np.zeros_like(image)
+    bounds = np.concatenate(([0], thresholds, [256]))
+
+    # Assign evenly spaced grayscale levels to each segmented tissue region
+    levels = np.linspace(0, 255, len(bounds) - 1).astype(np.uint8)
+
+    for i in range(len(bounds) - 1):
+        mask = (image >= bounds[i]) & (image < bounds[i + 1])
+        segmented[mask] = levels[i]
+
+    return segmented
+
+
+# --- Execution Pipeline ---
+if __name__ == "__main__":
+    # 1. Load medical image (Replace with: cv2.imread('brain_mri.png', cv2.IMREAD_GRAYSCALE))
+    medical_img = generate_synthetic_mri(size=256)
+
+    # 2. Compute image histogram
+    hist, _ = np.histogram(medical_img.ravel(), bins=256, range=(0, 256))
+    total_pixels = medical_img.size
+
+    # 3. Configure GWO (3 thresholds = 4 tissue classes: Background, Fluid, Tissue, Lesion)
+    num_thresholds = 3
+    gwo = GreyWolfOptimizer(
+        obj_func=otsu_between_class_variance,
+        dim=num_thresholds,
+        n_wolves=25,
+        max_iter=60,
+    )
+
+    # 4. Run optimization
+    optimal_thresholds, best_variance, convergence = gwo.optimize(
+        hist, total_pixels
+    )
+    print(f"Optimal Intensity Thresholds found by GWO: {optimal_thresholds}")
+    print(f"Maximized Between-Class Variance: {best_variance:.2f}")
+
+    # 5. Segment the image and isolate the highest-intensity region (e.g., tumor/lesion)
+    segmented_img = segment_image(medical_img, optimal_thresholds)
+    lesion_mask = (medical_img >= optimal_thresholds[-1]).astype(
+        np.uint8
+    ) * 255
+
+    # 6. Visualize Results
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+
+    axes[0].imshow(medical_img, cmap="gray")
+    axes[0].set_title("Input Medical Scan")
+    axes[0].axis("off")
+
+    axes[1].plot(hist, color="black")
+    for t in optimal_thresholds:
+        axes[1].axvline(t, color="red", linestyle="--", label=f"T={t}")
+    axes[1].set_title("Histogram & GWO Thresholds")
+    axes[1].set_xlabel("Pixel Intensity")
+
+    axes[2].imshow(segmented_img, cmap="viridis")
+    axes[2].set_title("Multi-Level Segmented Tissues")
+    axes[2].axis("off")
+
+    axes[3].imshow(lesion_mask, cmap="gray")
+    axes[3].set_title("Isolated Target ROI (Lesion)")
+    axes[3].axis("off")
+
+    plt.tight_layout()
+    plt.show()
+    print("NRUPATHUNGA A V 1BM24CS193")
