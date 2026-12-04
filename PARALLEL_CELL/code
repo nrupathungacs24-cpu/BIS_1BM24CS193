@@ -1,0 +1,184 @@
+import random
+import math
+from concurrent.futures import ThreadPoolExecutor
+
+# ==========================================
+# 1. FOREST GRID & FIRE SPREAD PARAMETERS
+# ==========================================
+random.seed(42)  # For reproducible lab results
+
+GRID_ROWS = 20
+GRID_COLS = 35
+MAX_STEPS = 12
+NUM_WORKERS = 4  # Parallel worker threads for row-chunk processing
+
+# Cell States
+EMPTY   = 0  # Bare ground / firebreak ('.')
+TREE    = 1  # Healthy combustible vegetation ('T')
+BURNING = 2  # Active fire ('*')
+BURNED  = 3  # Ash / exhausted fuel ('#')
+
+SYMBOLS = {
+    EMPTY:   ".",
+    TREE:    "T",
+    BURNING: "*",
+    BURNED:  "#"
+}
+
+# Environmental Factors
+TREE_DENSITY = 0.78      # Initial probability a cell contains a tree
+BASE_IGNITION_PROB = 0.35
+WIND_DIR = (0, 1)        # Wind blowing East (d_row=0, d_col=+1)
+WIND_STRENGTH = 0.28     # Extra ignition boost in the downwind direction
+
+
+# ==========================================
+# 2. FOREST INITIALIZATION
+# ==========================================
+def initialize_forest(rows, cols):
+    """Creates a 2D forest grid with a central firebreak and an ignition point."""
+    grid = [
+        [TREE if random.random() < TREE_DENSITY else EMPTY for _ in range(cols)]
+        for _ in range(rows)
+    ]
+
+    # Add a partial vertical firebreak column with a small gap
+    firebreak_col = cols // 2
+    for r in range(rows):
+        if r < rows // 2 - 1 or r > rows // 2 + 1:
+            grid[r][firebreak_col] = EMPTY
+
+    # Ignite initial fire near the western side
+    start_r, start_c = rows // 2, 4
+    grid[start_r][start_c] = BURNING
+    grid[start_r - 1][start_c] = BURNING
+    return grid
+
+
+# ==========================================
+# 3. CELL TRANSITION RULE & PARALLEL UPDATE
+# ==========================================
+def compute_cell_next_state(grid, r, c, step_seed):
+    """
+    Pure local transition rule for cell (r, c) reading ONLY from the
+    read-only current `grid` (synchronous parallel cellular update).
+    """
+    state = grid[r][c]
+
+    if state == EMPTY or state == BURNED:
+        return state
+
+    if state == BURNING:
+        return BURNED  # Fuel burns out after 1 time step
+
+    # state == TREE: check 8 Moore neighbors for active fire
+    rng = random.Random(step_seed + r * 1009 + c * 9176)
+    ignite_prob = 0.0
+
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr == 0 and dc == 0:
+                continue
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < GRID_ROWS and 0 <= nc < GRID_COLS:
+                if grid[nr][nc] == BURNING:
+                    # Direction vector from burning neighbor (nr, nc) to current cell (r, c)
+                    spread_dr, spread_dc = -dr, -dc
+                    norm = math.hypot(spread_dr, spread_dc)
+                    wind_alignment = (
+                        (spread_dr * WIND_DIR[0] + spread_dc * WIND_DIR[1]) / norm
+                    )
+
+                    # Diagonal neighbors are slightly farther than orthogonal neighbors
+                    distance_factor = 0.75 if (dr != 0 and dc != 0) else 1.0
+                    prob = (BASE_IGNITION_PROB + WIND_STRENGTH * wind_alignment) * distance_factor
+                    prob = max(0.05, min(0.95, prob))
+
+                    # Combine independent ignition chances from multiple burning neighbors
+                    ignite_prob = 1.0 - (1.0 - ignite_prob) * (1.0 - prob)
+
+    if ignite_prob > 0.0 and rng.random() < ignite_prob:
+        return BURNING
+    return TREE
+
+
+def process_row_chunk(args):
+    """Worker function executed in parallel across grid row partitions."""
+    grid, start_row, end_row, step_seed = args
+    chunk_result = []
+    for r in range(start_row, end_row):
+        new_row = [
+            compute_cell_next_state(grid, r, c, step_seed)
+            for c in range(GRID_COLS)
+        ]
+        chunk_result.append(new_row)
+    return start_row, chunk_result
+
+
+def step_parallel_ca(grid, step_num):
+    """Updates the entire cellular grid synchronously using parallel workers."""
+    next_grid = [[EMPTY] * GRID_COLS for _ in range(GRID_ROWS)]
+    chunk_size = math.ceil(GRID_ROWS / NUM_WORKERS)
+    tasks = []
+
+    for w in range(NUM_WORKERS):
+        r_start = w * chunk_size
+        r_end = min(GRID_ROWS, (w + 1) * chunk_size)
+        if r_start < r_end:
+            tasks.append((grid, r_start, r_end, step_num * 100000))
+
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        for r_start, chunk_rows in executor.map(process_row_chunk, tasks):
+            for offset, row_data in enumerate(chunk_rows):
+                next_grid[r_start + offset] = row_data
+
+    return next_grid
+
+
+# ==========================================
+# 4. SIMULATION & VISUALIZATION
+# ==========================================
+def count_states(grid):
+    counts = {EMPTY: 0, TREE: 0, BURNING: 0, BURNED: 0}
+    for row in grid:
+        for cell in row:
+            counts[cell] += 1
+    return counts
+
+
+def display_grid(grid, step):
+    counts = count_states(grid)
+    print(
+        f"\nStep {step:2d} | Trees: {counts[TREE]:3d} | "
+        f"Burning (*): {counts[BURNING]:3d} | Burned (#): {counts[BURNED]:3d}"
+    )
+    for row in grid:
+        print("  " + "".join(SYMBOLS[cell] for cell in row))
+
+
+def run_simulation():
+    grid = initialize_forest(GRID_ROWS, GRID_COLS)
+    display_grid(grid, 0)
+
+    for step in range(1, MAX_STEPS + 1):
+        grid = step_parallel_ca(grid, step)
+        counts = count_states(grid)
+
+        if step % 3 == 0 or counts[BURNING] == 0 or step == MAX_STEPS:
+            display_grid(grid, step)
+
+        if counts[BURNING] == 0:
+            print(f"\nFire extinguished at step {step}.")
+            break
+
+    final_counts = count_states(grid)
+    total_trees = final_counts[TREE] + final_counts[BURNED]
+    burned_pct = (final_counts[BURNED] / total_trees) * 100 if total_trees else 0.0
+    print("\n--- Fire Spread Simulation Summary ---")
+    print(f"Surviving Forest : {final_counts[TREE]} trees")
+    print(f"Total Burned     : {final_counts[BURNED]} trees ({burned_pct:.2f}% of forest)")
+
+
+if __name__ == "__main__":
+    print("NRUPATHUNGA_A_V 1BM24CS193")
+    run_simulation()
