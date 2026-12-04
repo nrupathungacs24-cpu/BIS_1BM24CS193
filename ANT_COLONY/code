@@ -1,0 +1,165 @@
+import random
+
+# ==========================================
+# 1. JOB SHOP PROBLEM INSTANCE & PARAMETERS
+# ==========================================
+random.seed(42)  # For reproducible lab results
+
+# Each job is a sequence of (machine_id, processing_time) operations
+JOBS = [
+    [(0, 3), (1, 2), (2, 2)],  # Job 0: Machine 0 (3h) -> Machine 1 (2h) -> Machine 2 (2h)
+    [(0, 2), (2, 1), (1, 4)],  # Job 1: Machine 0 (2h) -> Machine 2 (1h) -> Machine 1 (4h)
+    [(1, 4), (2, 3), (0, 3)],  # Job 2: Machine 1 (4h) -> Machine 2 (3h) -> Machine 0 (3h)
+    [(2, 2), (0, 4), (1, 2)]   # Job 3: Machine 2 (2h) -> Machine 0 (4h) -> Machine 1 (2h)
+]
+
+NUM_JOBS = len(JOBS)
+NUM_MACHINES = 3
+
+# Flatten all operations into unique node IDs: (job_id, op_idx)
+OPERATIONS = [
+    (j, op_idx)
+    for j in range(NUM_JOBS)
+    for op_idx in range(len(JOBS[j]))
+]
+NUM_OPS = len(OPERATIONS)
+OP_TO_ID = {op: idx for idx, op in enumerate(OPERATIONS)}
+
+# ACO Hyperparameters
+NUM_ANTS = 20
+MAX_ITERATIONS = 80
+ALPHA = 1.0          # Importance of pheromone trail
+BETA = 2.0           # Importance of heuristic (shorter processing time)
+EVAPORATION = 0.2    # Pheromone evaporation rate (rho)
+Q = 100.0            # Pheromone deposit constant
+
+# Pheromone matrix: pheromone[from_op_id][to_op_id] (index NUM_OPS is virtual start node)
+pheromone = [[1.0 for _ in range(NUM_OPS)] for _ in range(NUM_OPS + 1)]
+
+
+# ==========================================
+# 2. SCHEDULE EVALUATION (MAKESPAN)
+# ==========================================
+def evaluate_schedule(sequence):
+    """
+    Decodes an ordered list of (job_id, op_idx) operations into a valid schedule
+    and returns the total makespan (completion time of the last job) and details.
+    """
+    job_ready_time = [0] * NUM_JOBS
+    machine_ready_time = [0] * NUM_MACHINES
+    schedule_details = []
+
+    for job_id, op_idx in sequence:
+        machine_id, duration = JOBS[job_id][op_idx]
+        start_time = max(job_ready_time[job_id], machine_ready_time[machine_id])
+        end_time = start_time + duration
+
+        job_ready_time[job_id] = end_time
+        machine_ready_time[machine_id] = end_time
+        schedule_details.append((job_id, op_idx, machine_id, start_time, end_time))
+
+    makespan = max(machine_ready_time)
+    return makespan, schedule_details
+
+
+# ==========================================
+# 3. ANT SOLUTION CONSTRUCTION & PHEROMONES
+# ==========================================
+def construct_ant_schedule():
+    """Builds a precedence-valid operation sequence for a single ant."""
+    next_op_for_job = [0] * NUM_JOBS
+    sequence = []
+    current_node = NUM_OPS  # Start from virtual start node
+
+    while len(sequence) < NUM_OPS:
+        # Candidate operations are the next unscheduled operation for each incomplete job
+        candidates = [
+            (j, next_op_for_job[j])
+            for j in range(NUM_JOBS)
+            if next_op_for_job[j] < len(JOBS[j])
+        ]
+
+        # Compute transition probabilities using pheromone and heuristic (1 / duration)
+        weights = []
+        for cand in candidates:
+            cand_id = OP_TO_ID[cand]
+            _, duration = JOBS[cand[0]][cand[1]]
+            tau = pheromone[current_node][cand_id] ** ALPHA
+            eta = (1.0 / duration) ** BETA
+            weights.append(tau * eta)
+
+        total_weight = sum(weights)
+        probabilities = [w / total_weight for w in weights]
+
+        # Roulette-wheel selection
+        r = random.random()
+        cumulative = 0.0
+        chosen_op = candidates[-1]
+        for cand, prob in zip(candidates, probabilities):
+            cumulative += prob
+            if r <= cumulative:
+                chosen_op = cand
+                break
+
+        sequence.append(chosen_op)
+        next_op_for_job[chosen_op[0]] += 1
+        current_node = OP_TO_ID[chosen_op]
+
+    return sequence
+
+
+def update_pheromones(ant_solutions):
+    """Evaporates existing pheromones and deposits new trails based on makespan."""
+    # 1. Evaporation
+    for i in range(NUM_OPS + 1):
+        for j in range(NUM_OPS):
+            pheromone[i][j] *= (1.0 - EVAPORATION)
+            pheromone[i][j] = max(0.01, pheromone[i][j])  # Numerical floor
+
+    # 2. Deposit pheromone proportional to solution quality (Q / makespan)
+    for sequence, makespan in ant_solutions:
+        deposit = Q / makespan
+        prev_node = NUM_OPS
+        for op in sequence:
+            curr_node = OP_TO_ID[op]
+            pheromone[prev_node][curr_node] += deposit
+            prev_node = curr_node
+
+
+# ==========================================
+# 4. MAIN ACO OPTIMIZATION LOOP
+# ==========================================
+def run_aco():
+    best_sequence = None
+    best_makespan = float("inf")
+    best_details = []
+
+    for iteration in range(MAX_ITERATIONS):
+        ant_solutions = []
+
+        for _ in range(NUM_ANTS):
+            seq = construct_ant_schedule()
+            makespan, details = evaluate_schedule(seq)
+            ant_solutions.append((seq, makespan))
+
+            if makespan < best_makespan:
+                best_makespan = makespan
+                best_sequence = seq
+                best_details = details
+
+        update_pheromones(ant_solutions)
+
+        if iteration % 20 == 0 or iteration == MAX_ITERATIONS - 1:
+            print(f"Iter {iteration:3d} | Best Makespan: {best_makespan} hours")
+
+    return best_sequence, best_makespan, best_details
+
+
+if __name__ == "__main__":
+    print("NRUPATHUNGA_A_V 1BM24CS193")
+    _, optimal_makespan, schedule = run_aco()
+    print("\n--- Job Scheduling Optimization Complete ---")
+    print(f"Minimum Total Completion Time (Makespan): {optimal_makespan} hours")
+    print("\nOptimal Execution Schedule:")
+    for job_id, op_idx, machine_id, start, end in schedule:
+        print(f"  Job {job_id} - Op {op_idx + 1} | Machine {machine_id} | Start: {start:2d}h -> End: {end:2d}h")
