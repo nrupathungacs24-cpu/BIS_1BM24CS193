@@ -1,0 +1,134 @@
+import random
+import math
+
+# ==========================================
+# 1. AGRICULTURAL FIELD & SENSOR PARAMETERS
+# ==========================================
+random.seed(42)  # For reproducible lab results
+
+FIELD_WIDTH = 100.0     # Farm field width in meters (0 to 100m)
+FIELD_HEIGHT = 100.0    # Farm field height in meters (0 to 100m)
+NUM_SENSORS = 8         # Number of IoT soil/weather sensors to deploy
+SENSOR_RADIUS = 22.0    # Effective sensing range of each node (meters)
+GRID_STEP = 5.0         # Resolution of sample points across the field (meters)
+
+# PSO Hyperparameters
+NUM_PARTICLES = 30
+MAX_ITERATIONS = 100
+W = 0.72                # Inertia weight (balances exploration vs exploitation)
+C1 = 1.49               # Cognitive coefficient (particle's own best experience)
+C2 = 1.49               # Social coefficient (swarm's global best experience)
+
+# Generate a grid of crop monitoring points across the field
+FIELD_POINTS = [
+    (x, y)
+    for x in range(0, int(FIELD_WIDTH) + 1, int(GRID_STEP))
+    for y in range(0, int(FIELD_HEIGHT) + 1, int(GRID_STEP))
+]
+TOTAL_POINTS = len(FIELD_POINTS)
+
+
+# ==========================================
+# 2. FITNESS FUNCTION (FIELD COVERAGE)
+# ==========================================
+def calculate_coverage(position):
+    """
+    Evaluates what percentage of the agricultural field is covered
+    by the sensor coordinates encoded in `position`.
+    `position` is a flat list: [x1, y1, x2, y2, ..., xn, yn]
+    """
+    sensors = [(position[i], position[i + 1]) for i in range(0, len(position), 2)]
+    covered_points = 0
+
+    for px, py in FIELD_POINTS:
+        # Check if point (px, py) falls within the radius of at least one sensor
+        for sx, sy in sensors:
+            dist = math.hypot(px - sx, py - sy)
+            if dist <= SENSOR_RADIUS:
+                covered_points += 1
+                break
+
+    coverage_ratio = covered_points / TOTAL_POINTS
+    return coverage_ratio
+
+
+# ==========================================
+# 3. PARTICLE CLASS & SWARM INITIALIZATION
+# ==========================================
+class Particle:
+    def __init__(self):
+        # Position vector: [x1, y1, x2, y2, ..., xN, yN]
+        self.position = []
+        self.velocity = []
+        for _ in range(NUM_SENSORS):
+            self.position.append(random.uniform(0, FIELD_WIDTH))
+            self.position.append(random.uniform(0, FIELD_HEIGHT))
+            self.velocity.append(random.uniform(-5.0, 5.0))
+            self.velocity.append(random.uniform(-5.0, 5.0))
+
+        self.best_position = self.position[:]
+        self.best_fitness = calculate_coverage(self.position)
+
+    def update_velocity(self, global_best_position):
+        for i in range(len(self.position)):
+            r1 = random.random()
+            r2 = random.random()
+
+            cognitive = C1 * r1 * (self.best_position[i] - self.position[i])
+            social = C2 * r2 * (global_best_position[i] - self.position[i])
+            self.velocity[i] = (W * self.velocity[i]) + cognitive + social
+
+            # Clamp velocity to prevent sensors from jumping wildly
+            self.velocity[i] = max(-15.0, min(15.0, self.velocity[i]))
+
+    def update_position(self):
+        for i in range(0, len(self.position), 2):
+            # Update X coordinate and clamp within field width
+            self.position[i] += self.velocity[i]
+            self.position[i] = max(0.0, min(FIELD_WIDTH, self.position[i]))
+
+            # Update Y coordinate and clamp within field height
+            self.position[i + 1] += self.velocity[i + 1]
+            self.position[i + 1] = max(0.0, min(FIELD_HEIGHT, self.position[i + 1]))
+
+        current_fitness = calculate_coverage(self.position)
+        if current_fitness > self.best_fitness:
+            self.best_fitness = current_fitness
+            self.best_position = self.position[:]
+
+
+# ==========================================
+# 4. MAIN PSO OPTIMIZATION LOOP
+# ==========================================
+def run_pso():
+    swarm = [Particle() for _ in range(NUM_PARTICLES)]
+
+    # Initialize global best
+    global_best_particle = max(swarm, key=lambda p: p.best_fitness)
+    global_best_position = global_best_particle.best_position[:]
+    global_best_fitness = global_best_particle.best_fitness
+
+    for iteration in range(MAX_ITERATIONS):
+        for particle in swarm:
+            particle.update_velocity(global_best_position)
+            particle.update_position()
+
+            if particle.best_fitness > global_best_fitness:
+                global_best_fitness = particle.best_fitness
+                global_best_position = particle.best_position[:]
+
+        if iteration % 20 == 0 or iteration == MAX_ITERATIONS - 1:
+            print(f"Iter {iteration:3d} | Best Field Coverage: {global_best_fitness * 100:.2f}%")
+
+    return global_best_position, global_best_fitness
+
+
+if __name__ == "__main__":
+    print("NRUPATHUNGA_A_V 1BM24CS193")
+    best_coords, max_coverage = run_pso()
+    print("\n--- Sensor Deployment Optimization Complete ---")
+    print(f"Total Field Coverage Achieved: {max_coverage * 100:.2f}% ({NUM_SENSORS} sensors)")
+    print("Optimal Sensor Coordinates (X, Y in meters):")
+    for idx in range(0, len(best_coords), 2):
+        sensor_num = (idx // 2) + 1
+        print(f"  Sensor {sensor_num}: ({best_coords[idx]:6.2f}m, {best_coords[idx + 1]:6.2f}m)")
